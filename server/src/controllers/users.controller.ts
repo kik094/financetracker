@@ -3,6 +3,7 @@ import { pool } from "../config/database.js";
 
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
+import { DEFAULT_CATEGORIES } from "../config/default-categories.js";
 
 const PG_UNIQUE_VIOLATION = "23505";
 
@@ -13,7 +14,7 @@ const isUniqueViolation = (error: unknown) =>
   error.code === PG_UNIQUE_VIOLATION;
 
 export const registerUser = async (req: Request, res: Response) => {
-  const { name, email, password } = req.body;
+  const { name, email, password } = req.body ?? {};
 
   if (!name || !email || !password) {
     return res.status(400).json({
@@ -63,21 +64,36 @@ export const registerUser = async (req: Request, res: Response) => {
     });
   }
 
-  try {
-    const passwordHash = await bcrypt.hash(password, 12);
+  const passwordHash = await bcrypt.hash(password, 12);
+  const client = await pool.connect();
 
-    const result = await pool.query(
+  try {
+    await client.query("BEGIN");
+
+    const result = await client.query(
       `INSERT INTO users (name, email, password_hash)
-   VALUES ($1, $2, $3)
-   RETURNING id, name, email, created_at`,
+       VALUES ($1, $2, $3)
+       RETURNING id, name, email, created_at`,
       [normalizedName, normalizedEmail, passwordHash],
     );
 
+    const newUser = result.rows[0];
+
+    for (const category of DEFAULT_CATEGORIES) {
+      await client.query(
+        "INSERT INTO categories (user_id, name, type) VALUES ($1, $2, $3)",
+        [newUser.id, category.name, category.type],
+      );
+    }
+
+    await client.query("COMMIT");
+
     return res.status(201).json({
       message: "User registered successfully!",
-      user: result.rows[0],
+      user: newUser,
     });
   } catch (error) {
+    await client.query("ROLLBACK");
     if (isUniqueViolation(error)) {
       return res.status(409).json({
         message: "Email is already registered.",
@@ -85,11 +101,13 @@ export const registerUser = async (req: Request, res: Response) => {
     }
 
     throw error;
+  } finally {
+    client.release();
   }
 };
 
 export const loginUser = async (req: Request, res: Response) => {
-  const { email, password } = req.body;
+  const { email, password } = req.body ?? {};
 
   if (!email || !password) {
     return res.status(400).json({
@@ -143,4 +161,21 @@ export const loginUser = async (req: Request, res: Response) => {
       email: user.email,
     },
   });
+};
+
+export const getMe = async (req: Request, res: Response) => {
+  const result = await pool.query(
+    "SELECT id, name, email, created_at FROM users WHERE id = $1",
+    [res.locals.userId],
+  );
+
+  const user = result.rows[0];
+
+  if (!user) {
+    return res.status(401).json({
+      message: "User no longer exists.",
+    });
+  }
+
+  return res.json({ user });
 };
